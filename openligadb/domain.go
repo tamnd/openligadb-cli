@@ -2,8 +2,7 @@ package openligadb
 
 import (
 	"context"
-	"net/url"
-	"strings"
+	"fmt"
 
 	"github.com/tamnd/any-cli/kit"
 	"github.com/tamnd/any-cli/kit/errs"
@@ -15,20 +14,15 @@ import (
 //	import _ "github.com/tamnd/openligadb-cli/openligadb"
 //
 // exactly as a database/sql program enables a driver with `import _
-// "github.com/lib/pq"`. The init below registers it; the host then dereferences
-// openligadb:// URIs by routing to the operations Register installs. The same
-// Domain also builds the standalone openligadb binary (see cli.NewApp), so the
-// binary and a host share one source of truth.
-//
-// This is the scaffold's starting point: one resource type, "page", served by a
-// resolver op and a list op. Add your real types here as you model the site.
+// "github.com/lib/pq"`. The init below registers it; the host then
+// dereferences openligadb:// URIs by routing to the operations Register
+// installs.
 func init() { kit.Register(Domain{}) }
 
-// Domain is the openligadb driver. It carries no state; the per-run client is
-// built by the factory Register hands kit.
+// Domain is the OpenLigaDB driver.
 type Domain struct{}
 
-// Info describes the scheme, the hostnames a pasted link is matched against, and
+// Info describes the scheme, hostnames a pasted link is matched against, and
 // the identity reused for the binary's help and version.
 func (Domain) Info() kit.DomainInfo {
 	return kit.DomainInfo{
@@ -36,40 +30,59 @@ func (Domain) Info() kit.DomainInfo {
 		Hosts:  []string{Host},
 		Identity: kit.Identity{
 			Binary: "openligadb",
-			Short:  "A command line for openligadb.",
-			Long: `A command line for openligadb.
+			Short:  "German football statistics from OpenLigaDB.",
+			Long: `A command line for OpenLigaDB — German football (soccer) data.
 
-openligadb reads public openligadb data over plain HTTPS, shapes it into
-clean records, and prints output that pipes into the rest of your tools. No API
-key, nothing to run alongside it.`,
-			Site: Host,
+openligadb reads public OpenLigaDB data over plain HTTPS, shapes it into
+clean records, and prints output that pipes into the rest of your tools.
+No API key, nothing to run alongside it.
+
+Common league shortcuts: bl1 (1st Bundesliga), bl2 (2nd Bundesliga), dfb (DFB Pokal).`,
+			Site: "openligadb.de",
 			Repo: "https://github.com/tamnd/openligadb-cli",
 		},
 	}
 }
 
-// Register installs the client factory and every operation onto app. A resolver
-// op (Single) names its own record type and answers `ant get`; a List op
-// enumerates a parent resource's members and answers `ant ls`.
+// Register installs the client factory and every operation onto app.
 func (Domain) Register(app *kit.App) {
 	app.SetClient(newClient)
 
-	// Resolver op: one record per id, the home of `openligadb page` and
-	// `ant get openligadb://page/<id>`.
-	kit.Handle(app, kit.OpMeta{Name: "page", Group: "read", Single: true,
-		Summary: "Fetch a page by path or URL", URIType: "page", Resolver: true,
-		Args: []kit.Arg{{Name: "ref", Help: "page path or URL"}}}, getPage)
+	// leagues: list all available leagues
+	kit.Handle(app, kit.OpMeta{
+		Name:    "leagues",
+		Group:   "read",
+		List:    true,
+		Summary: "List all available leagues",
+		Args:    []kit.Arg{},
+	}, listLeagues)
 
-	// List op: members of a page, the home of `openligadb links` and `ant ls`.
-	// It emits page stubs, so every listed member is itself an addressable
-	// openligadb://page/ URI a host can follow.
-	kit.Handle(app, kit.OpMeta{Name: "links", Group: "read", List: true,
-		Summary: "List the pages a page links to", URIType: "page",
-		Args: []kit.Arg{{Name: "ref", Help: "page path or URL"}}}, listLinks)
+	// matches: get matches for a league season (optionally a specific match day)
+	kit.Handle(app, kit.OpMeta{
+		Name:    "matches",
+		Group:   "read",
+		List:    true,
+		Summary: "List matches for a league season",
+		Args: []kit.Arg{
+			{Name: "league", Help: "league shortcut (e.g. bl1, bl2, dfb)"},
+			{Name: "season", Help: "season year (e.g. 2023)"},
+		},
+	}, listMatches)
+
+	// groups: list match days/groups for a league season
+	kit.Handle(app, kit.OpMeta{
+		Name:    "groups",
+		Group:   "read",
+		List:    true,
+		Summary: "List match days (groups) for a league season",
+		Args: []kit.Arg{
+			{Name: "league", Help: "league shortcut (e.g. bl1, bl2, dfb)"},
+			{Name: "season", Help: "season year (e.g. 2023)"},
+		},
+	}, listGroups)
 }
 
-// newClient builds the client from the host-resolved config, so a host and the
-// standalone binary pace and identify themselves the same way.
+// newClient builds the client from the host-resolved config.
 func newClient(_ context.Context, cfg kit.Config) (any, error) {
 	c := NewClient()
 	if cfg.UserAgent != "" {
@@ -88,40 +101,61 @@ func newClient(_ context.Context, cfg kit.Config) (any, error) {
 }
 
 // --- inputs ---
-//
-// Each handler takes a typed input struct. kit fills the fields from the tags:
-// kit:"arg" is a positional argument, kit:"flag,inherit" binds the framework's
-// shared flag of the same name, and kit:"inject" receives the client newClient
-// builds.
 
-type pageRef struct {
-	Ref    string  `kit:"arg" help:"page path or URL"`
+type leaguesIn struct {
+	Limit  int     `kit:"flag,inherit" help:"max results"`
 	Client *Client `kit:"inject"`
 }
 
-type listRef struct {
-	Ref    string  `kit:"arg" help:"page path or URL"`
+type matchesIn struct {
+	League string  `kit:"arg" help:"league shortcut (e.g. bl1, bl2, dfb)"`
+	Season string  `kit:"arg" help:"season year (e.g. 2023)"`
+	Day    int     `kit:"flag" help:"specific match day (Spieltag)"`
 	Limit  int     `kit:"flag,inherit" help:"max results"`
+	Client *Client `kit:"inject"`
+}
+
+type groupsIn struct {
+	League string  `kit:"arg" help:"league shortcut (e.g. bl1, bl2, dfb)"`
+	Season string  `kit:"arg" help:"season year (e.g. 2023)"`
 	Client *Client `kit:"inject"`
 }
 
 // --- handlers ---
 
-func getPage(ctx context.Context, in pageRef, emit func(*Page) error) error {
-	p, err := in.Client.GetPage(ctx, pagePath(in.Ref))
+func listLeagues(ctx context.Context, in leaguesIn, emit func(*League) error) error {
+	leagues, err := in.Client.Leagues(ctx, in.Limit)
 	if err != nil {
 		return mapErr(err)
 	}
-	return emit(p)
+	for i := range leagues {
+		if err := emit(&leagues[i]); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
-func listLinks(ctx context.Context, in listRef, emit func(*Page) error) error {
-	pages, err := in.Client.PageLinks(ctx, pagePath(in.Ref), in.Limit)
+func listMatches(ctx context.Context, in matchesIn, emit func(*Match) error) error {
+	matches, err := in.Client.Matches(ctx, in.League, in.Season, in.Day, in.Limit)
 	if err != nil {
 		return mapErr(err)
 	}
-	for _, p := range pages {
-		if err := emit(p); err != nil {
+	for i := range matches {
+		if err := emit(&matches[i]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func listGroups(ctx context.Context, in groupsIn, emit func(*Group) error) error {
+	groups, err := in.Client.Groups(ctx, in.League, in.Season)
+	if err != nil {
+		return mapErr(err)
+	}
+	for i := range groups {
+		if err := emit(&groups[i]); err != nil {
 			return err
 		}
 	}
@@ -130,44 +164,27 @@ func listLinks(ctx context.Context, in listRef, emit func(*Page) error) error {
 
 // --- Resolver: the URI-native string functions, pure and network-free ---
 
-// Classify turns any accepted input — a bare path or a full openligadb.com URL —
-// into the canonical (type, id), so `ant resolve` and `ant url` touch no network.
+// Classify turns any accepted input into the canonical (type, id).
 func (Domain) Classify(input string) (uriType, id string, err error) {
-	id = pagePath(input)
-	if id == "" {
-		return "", "", errs.Usage("unrecognized openligadb reference: %q", input)
+	if input == "" {
+		return "", "", errs.Usage("openligadb: empty reference")
 	}
-	return "page", id, nil
+	return "league", input, nil
 }
 
 // Locate is the inverse: the live https URL for a (type, id).
 func (Domain) Locate(uriType, id string) (string, error) {
-	if uriType != "page" {
+	switch uriType {
+	case "league":
+		return fmt.Sprintf("https://openligadb.de/league/%s", id), nil
+	case "match":
+		return fmt.Sprintf("https://openligadb.de/match/%s", id), nil
+	default:
 		return "", errs.Usage("openligadb has no resource type %q", uriType)
 	}
-	return BaseURL + "/" + strings.Trim(id, "/"), nil
 }
 
-// --- helpers ---
-
-// pagePath turns any accepted input into the canonical page id: the path of a
-// full URL on this host, or a bare path with its slashes trimmed.
-func pagePath(input string) string {
-	input = strings.TrimSpace(input)
-	if u, err := url.Parse(input); err == nil && (u.Scheme == "http" || u.Scheme == "https") {
-		return strings.Trim(u.Path, "/")
-	}
-	return strings.Trim(input, "/")
-}
-
-// mapErr converts a library error into the kit error kind that carries the right
-// exit code, so a host renders the same outcomes the standalone binary does. As
-// you add sentinel errors to the library, map them here, for example:
-//
-//	case errors.Is(err, ErrNotFound):
-//		return errs.NotFound("%s", err.Error())
-//	case errors.Is(err, ErrRateLimited):
-//		return errs.RateLimited("%s", err.Error())
+// mapErr converts a library error into the appropriate kit error kind.
 func mapErr(err error) error {
 	return err
 }
